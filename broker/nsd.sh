@@ -224,3 +224,4 @@ if [ "${#ent_rel[@]}" -gt 0 ]; then
 fi
 
 echo "Gotowe: naprawiono $n_ok, przywrócono nazw $n_name, pominięto $n_skip, błędy $n_err"
+

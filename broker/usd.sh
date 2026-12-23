@@ -206,3 +206,4 @@ for f in "${files[@]}"; do
 done
 
 echo "Gotowe: uszkodzono $n_ok, zrenomowano $n_ren, pominięto $n_skip, błędy $n_err"
+
