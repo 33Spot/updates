@@ -1,15 +1,19 @@
 #!/usr/bin/env bash
 # napraw_mp4.sh — przywraca pliki MP4 uszkodzone przez uszkodz_mp4.sh
 #
-# Odczytuje trailer z końca pliku ([oryginalny nagłówek][rozmiar][znacznik]),
-# odtwarza nagłówek i ucinа plik do oryginalnego rozmiaru.
-# Efekt: plik jest identyczny (bajt w bajt) z plikiem sprzed uszkodzenia.
+# Robi dwie rzeczy:
+#   1. zawartość: odczytuje trailer z końca pliku ([nagłówek][rozmiar][znacznik]),
+#      odtwarza nagłówek i ucinа plik do oryginalnego rozmiaru → plik jest
+#      identyczny (bajt w bajt) ze stanem sprzed uszkodzenia;
+#   2. nazwy: według names.txt przywraca oryginalne nazwy plików
+#      (file1 → np. odcinek 01.mp4), po czym zużyte wpisy kasuje.
 #
 # Użycie:
-#   ./napraw_mp4.sh                 # tryb automatyczny: wszystkie *.mp4
-#                                   # w katalogu tego skryptu i podkatalogach
-#                                   # (naprawia tylko te ze znacznikiem)
-#   ./napraw_mp4.sh film1.mp4 ...   # tylko podane pliki
+#   ./napraw_mp4.sh                 # tryb auto: wszystkie *.mp4 w katalogu skryptu
+#                                   # i podkatalogach + wszystkie wpisy z names.txt
+#   ./napraw_mp4.sh film1.mp4 ...   # tylko podane pliki (i ich wpisy w names.txt)
+#
+# UWAGA: jeśli uszkadzałeś z HEADER_LEN=64, naprawiaj też z HEADER_LEN=64.
 
 set -euo pipefail
 
@@ -20,30 +24,66 @@ HEADER_LEN="${HEADER_LEN:-32}"   # musi być zgodne z uszkodz_mp4.sh
 usage() {
     echo "Użycie: $0 [plik.mp4 ...]" >&2
     echo "  bez argumentów : naprawia wszystkie *.mp4 w katalogu skryptu i podkatalogach" >&2
-    echo "                  (tylko te uszkodzone przez uszkodz_mp4.sh — reszta pomijana po cichu)" >&2
-    echo "  z argumentami  : naprawia tylko podane pliki" >&2
+    echo "                  oraz przywraca nazwy z names.txt" >&2
+    echo "  z argumentami  : naprawia tylko podane pliki (i ich wpisy z names.txt)" >&2
     exit 1
 }
 
 case "${1:-}" in -h|--help) usage ;; esac
 
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+names_file="$script_dir/names.txt"
+
+# ścieżka bezwzględna (z normalizacją "." i "..")
+abs() {
+    if command -v realpath >/dev/null 2>&1; then
+        realpath -m -- "$1"
+    else
+        case "$1" in /*) printf '%s\n' "$1" ;; *) printf '%s/%s\n' "$PWD" "$1" ;; esac
+    fi
+}
+
 # --- zestaw plików do przetworzenia ---
 auto=0
 if [ $# -ge 1 ]; then
-    files=("$@")
+    files=()
+    for a in "$@"; do files+=("$(abs "$a")"); done
 else
     auto=1
-    script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
     files=()
-    # -print0 / read -d '' : poprawne nazwy ze spacjami, polskimi znakami itp.
     while IFS= read -r -d '' f; do
         files+=("$f")
     done < <(find "$script_dir" -type f -iname '*.mp4' -print0)
+fi
+
+# --- wczytaj names.txt (kolejność zachowana) ---
+ent_rel=(); ent_orig=()
+if [ -f "$names_file" ]; then
+    while IFS=$'\t' read -r np op; do
+        [ -z "$np" ] && continue
+        ent_rel+=("$np"); ent_orig+=("${op:-}")
+    done < "$names_file"
+fi
+
+# tryb auto: dorzuć też pliki wskazane przez names.txt (mogą leżeć poza drzewem)
+if [ "$auto" -eq 1 ] && [ "${#ent_rel[@]}" -gt 0 ]; then
+    for i in "${!ent_rel[@]}"; do
+        case "${ent_rel[i]}" in
+            /*) t="${ent_rel[i]}" ;;
+            *)  t="$script_dir/${ent_rel[i]}" ;;
+        esac
+        if [ -f "$t" ]; then files+=("$t"); fi
+    done
+fi
+
+# podsumowanie zbioru (tryb auto) — dopiero TERAZ, bo przemianowane pliki
+# (fileN bez rozszerzenia) dociągnęliśmy dopiero co z names.txt
+if [ "$auto" -eq 1 ]; then
     if [ "${#files[@]}" -eq 0 ]; then
-        echo "Nie znaleziono plików .mp4 w: $script_dir"
+        echo "Nie znaleziono plików .mp4 ani wpisów w names.txt w: $script_dir"
         exit 0
     fi
-    echo "Tryb automatyczny: znaleziono ${#files[@]} plików .mp4 w: $script_dir"
+    echo "Tryb automatyczny: do przetworzenia ${#files[@]} plików w: $script_dir"
 fi
 
 magic_len=${#MAGIC}
@@ -60,6 +100,7 @@ printf '%s' "$MAGIC" > "$magic_file"
 
 n_ok=0; n_skip=0; n_err=0
 
+# ===================== 1. naprawa zawartości =====================
 for f in "${files[@]}"; do
     if [ ! -f "$f" ]; then
         echo "POMINIĘTY (nie istnieje): $f" >&2
@@ -79,7 +120,7 @@ for f in "${files[@]}"; do
         n_err=$((n_err+1)); continue
     fi
     if ! cmp -s "$tmp" "$magic_file"; then
-        # w trybie automatycznym pomijamy po cichu (to zwykły, nienaruszony plik)
+        # w trybie auto pomijamy po cichu (zwykły, nienaruszony plik)
         if [ "$auto" -eq 0 ]; then
             echo "POMINIĘTY (brak znacznika — plik nie jest uszkodzony przez uszkodz_mp4.sh): $f" >&2
         fi
@@ -115,5 +156,71 @@ for f in "${files[@]}"; do
     n_ok=$((n_ok+1))
 done
 
-echo "Gotowe: naprawiono $n_ok, pominięto $n_skip, błędy $n_err"
+# ===================== 2. przywrócenie nazw z names.txt =====================
+n_name=0
+if [ "${#ent_rel[@]}" -gt 0 ]; then
+    kept_rel=(); kept_orig=()
 
+    # od końca: przy łańcuchach zmian (fileA→fileB→fileC) odwracana kolejność
+    # daje poprawny wynik
+    for ((i=${#ent_rel[@]}-1; i>=0; i--)); do
+        np="${ent_rel[i]}"; op="${ent_orig[i]}"
+        case "$np" in
+            /*) full="$np" ;;
+            *)  full="$script_dir/$np" ;;
+        esac
+
+        # zakres: tryb auto → wszystkie wpisy; z argumentami → tylko wskazane pliki
+        if [ "$auto" -eq 0 ]; then
+            allowed=0
+            full_a="$(abs "$full")"
+            for a in "${files[@]}"; do
+                if [ "$a" = "$full_a" ]; then allowed=1; break; fi
+            done
+            if [ "$allowed" -eq 0 ]; then
+                kept_rel+=("$np"); kept_orig+=("$op")   # zostawiamy na później
+                continue
+            fi
+        fi
+
+        if [ ! -e "$full" ]; then
+            # pliku już nie ma (nazwa przywrócona wcześniej albo plik skasowany)
+            if [ "$auto" -eq 0 ]; then
+                echo "WPIS POMINIĘTY (plik nie istnieje): $np" >&2
+            fi
+            continue                                        # kasujemy wpis
+        fi
+
+        dir="${full%/*}"
+        dest="$dir/$op"
+        if [ "$dest" != "$full" ] && [ -e "$dest" ]; then
+            echo "BŁĄD: nie zmieniam nazwy — $dest już istnieje (zostawiam wpis: $np → $op)" >&2
+            kept_rel+=("$np"); kept_orig+=("$op")
+            continue
+        fi
+        if [ "$dest" != "$full" ]; then
+            if ! mv -- "$full" "$dest"; then
+                echo "BŁĄD: nie udało się przywrócić nazwy: $np" >&2
+                kept_rel+=("$np"); kept_orig+=("$op")
+                continue
+            fi
+            echo "PRZYWRONO NAZWĘ: $full → $dest"
+            n_name=$((n_name+1))
+        fi
+        # wpis wykorzystany → nie trzymamy go dalej
+    done
+
+    # przepisz names.txt: zostają tylko nierozwiązane wpisy
+    if [ "${#kept_rel[@]}" -gt 0 ]; then
+        : > "$names_file"
+        for i in "${!kept_rel[@]}"; do
+            printf '%s\t%s\n' "${kept_rel[i]}" "${kept_orig[i]}" >> "$names_file"
+        done
+        echo "Zostało ${#kept_rel[@]} nierozwiązanych wpisów w names.txt"
+    else
+        rm -f "$names_file"
+        echo "names.txt: wszystkie wpisy wykorzystane → usuwam plik"
+    fi
+fi
+
+echo "Gotowe: naprawiono $n_ok, przywrócono nazw $n_name, pominięto $n_skip, błędy $n_err"
